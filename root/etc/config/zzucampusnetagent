@@ -3,6 +3,9 @@ config zzucampusnetagent 'config'
 	option baseurl 'portal1.zzu.edu.cn'
 	option auto_relogin '0'
 	option relogin_time '06:00'
+	# 定时重认证从哪里注销：留空 = 原 ePortal logout 接口；
+	# 填一个独立未认证校园网接口（如 macvlan）则从学校自助系统按线路 IP 下线
+	option self_reauth_iface ''
 	option watchdog '0'
 	# 掉线检测间隔：纯数字 = 分钟（cron）；加 s = 秒（如 5s，procd 常驻进程快速探测）
 	option watchdog_interval '5'

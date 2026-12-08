@@ -454,17 +454,23 @@ return view.extend({
         var s = m.section(form.NamedSection, 'config', 'zzucampusnetagent');
         var o;
 
-        o = s.option(form.Value, 'baseurl', '服务器地址 (Base URL)',
-            '按校区选择认证服务器，也可填写其它域名或 IP（可直接粘贴浏览器里认证页的地址；接口走 HTTPS，默认端口 802）');
+        o = s.option(form.Value, 'baseurl', '认证服务器地址（ePortal）',
+            '按校区选择认证服务器，也可直接输入其它域名或 IP（可直接粘贴浏览器里认证页的地址；接口走 HTTPS，默认端口 802）。输入框里显示的就是实际保存并使用的地址。');
         o.value('portal1.zzu.edu.cn', '荷园 / 柳园（portal1.zzu.edu.cn）');
         o.value('portal2.zzu.edu.cn', '松园（portal2.zzu.edu.cn）');
-        o.placeholder = 'portal1.zzu.edu.cn';
+        o.placeholder = '选择校区或输入地址';
         o.default = 'portal1.zzu.edu.cn';
 
         o = s.option(form.Flag, 'auto_relogin', '每天定时重新授权',
-            '到点对所有线路执行：若在线则先注销，间隔 1 秒后重新登录，保证授权不掉线');
+            '到点对所有线路执行：若在线则先注销，再重新登录');
         o.default = '0';
         o.rmempty = false;
+
+        o = s.option(widgets.NetworkSelect, 'self_reauth_iface', '定时自助注销接口',
+            '手动与定时重认证都改从这个接口登录学校自助系统，按线路 IP 下线后重登。请选一个独立的未认证校园网接口；留空继续使用原 ePortal 接口。自助系统使用 HTTP 明文传输校园网密码，只在接受此风险时启用。');
+        o.nocreate = true;
+        o.optional = true;
+        o.rmempty = true;
 
         o = s.option(form.Value, 'relogin_time', '定时时间', '24 小时制 HH:MM，默认 06:00（凌晨 6 点）');
         o.placeholder = '06:00';

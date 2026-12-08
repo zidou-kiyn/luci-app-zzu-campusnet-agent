@@ -517,17 +517,23 @@ return view.extend({
         var s = m.section(form.NamedSection, 'config', 'zzucampusnetagent');
         var o;
 
-        o = s.option(form.Value, 'baseurl', '服务器地址 (Base URL)',
-            '按校区选择认证服务器，也可填写其它域名或 IP（可直接粘贴浏览器里认证页的地址；接口走 HTTPS，默认端口 802）');
+        o = s.option(form.Value, 'baseurl', '认证服务器地址（ePortal）',
+            '按校区选择认证服务器，也可直接输入其它域名或 IP（可直接粘贴浏览器里认证页的地址；接口走 HTTPS，默认端口 802）。输入框里显示的就是实际保存并使用的地址。');
         o.value('portal1.zzu.edu.cn', '荷园 / 柳园（portal1.zzu.edu.cn）');
         o.value('portal2.zzu.edu.cn', '松园（portal2.zzu.edu.cn）');
-        o.placeholder = 'portal1.zzu.edu.cn';
+        o.placeholder = '选择校区或输入地址';
         o.default = 'portal1.zzu.edu.cn';
 
         o = s.option(form.Flag, 'auto_relogin', '每天定时重新授权',
-            '到点对所有线路执行：若在线则先注销，间隔 1 秒后重新登录，保证授权不掉线');
+            '到点对所有线路执行：若在线则先注销，再重新登录');
         o.default = '0';
         o.rmempty = false;
+
+        o = s.option(widgets.NetworkSelect, 'self_reauth_iface', '定时自助注销接口',
+            '手动与定时重认证都改从这个接口登录学校自助系统，按线路 IP 下线后重登。请选一个独立的未认证校园网接口；留空继续使用原 ePortal 接口。自助系统使用 HTTP 明文传输校园网密码，只在接受此风险时启用。');
+        o.nocreate = true;
+        o.optional = true;
+        o.rmempty = true;
 
         o = s.option(form.Value, 'relogin_time', '定时时间', '24 小时制 HH:MM，默认 06:00（凌晨 6 点）');
         o.placeholder = '06:00';
@@ -1520,9 +1526,41 @@ cmd_login() {
 	json_dump
 }
 
+# 页面「注销」：配置了管理接口时经自助系统按 IP 下线
+cmd_logout_self() (
+	local id="$1" iface="$2" addr account password msg rc result=0
+	json_init
+	json_add_int ts "$(date +%s)"
+	json_add_string id "$id"
+	account=$(lget "$id" account)
+	password=$(lget "$id" password)
+	if ! resolve_bind "$id" || [ -z "$BIND" ]; then
+		msg="${ERR:-该线路未绑定接口，无法按 IP 下线}"
+	elif [ -z "$account" ] || [ -z "$password" ]; then
+		msg="该线路未配置账号或密码"
+	elif ! self_open "$iface"; then
+		msg="$ERR"
+	elif ! self_login "$account" "$password"; then
+		msg="自助登录失败（页面变化或需要验证码）"
+	else
+		addr="$BIND"
+		self_tries=1
+		msg=$(self_logout "$id" "$addr"); rc=$?
+		case "$rc" in
+			0) msg="已从自助系统下线（$addr）"; result=1 ;;
+			2) result=0 ;;
+		esac
+	fi
+	json_add_int result "$result"
+	json_add_string msg "$msg"
+	json_dump
+)
+
 cmd_logout() {
-	local id="$1" raw json result msg
+	local id="$1" iface raw json result msg
 	line_exists "$id" || { bad_line "$id"; return; }
+	iface=$(cfg self_reauth_iface)
+	if [ -n "$iface" ]; then cmd_logout_self "$id" "$iface"; return; fi
 	json_init
 	json_add_int ts "$(date +%s)"
 	json_add_string id "$id"
@@ -1546,6 +1584,15 @@ res_log() {
 	else echo "failed ($(jsonfilter -s "$1" -e '@.msg' 2>/dev/null))"; fi
 }
 
+# 登录并返回日志文字：登录失败但线路已在线（被别处重登）也算达成
+login_log() {
+	local id="$1" out lg
+	out=$(cmd_login "$id")
+	lg=$(res_log "$out")
+	[ "$lg" = "ok" ] || [ "$(query_state "$id")" != "online" ] || lg="already online"
+	echo "$lg"
+}
+
 reauth_one() {
 	local id="$1" st lo=""
 	st=$(query_state "$id")
@@ -1553,13 +1600,186 @@ reauth_one() {
 		lo="logout $(res_log "$(cmd_logout "$id")"), "
 		sleep 1
 	fi
-	lo="${lo}login $(res_log "$(cmd_login "$id")")"
+	lo="${lo}login $(login_log "$id")"
 	logger -t "$TAG" "re-auth [$id]: $lo (was: $st, now: $(line_state "$id"))"
 }
 
+SELF_HOST=10.2.7.16
+SELF_URL="http://$SELF_HOST:8080"
+SELF_LOCK="/var/lock/zzucampusnetagent.self.lock"
+
+# 自助系统的网页会话同一时间只能一个：并发登录会让先前的会话失效
+# -n：拿不到锁立即返回，页面调用不会卡到 rpcd 超时
+self_lock_fd() {
+	command -v flock >/dev/null 2>&1 || return 0
+	flock -n -x 8 2>/dev/null
+}
+
+# 打开自助系统会话环境：$1 = 管理接口，成功则设置 self_bind / self_dev / self_dir
+self_open() {
+	local iface="$1" dev
+	command -v curl >/dev/null 2>&1 || { ERR="需要 curl（opkg/apk 安装 curl）"; return 1; }
+	network_flush_cache
+	network_get_ipaddr self_bind "$iface" && [ -n "$self_bind" ] || {
+		ERR="管理接口 $iface 未获取到 IPv4 地址"; return 1; }
+	network_get_device dev "$iface"
+	ip -4 route get "$SELF_HOST" from "$self_bind" 2>/dev/null |
+		awk -v dev="$dev" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==dev) ok=1} END{exit !ok}' || {
+		ERR="管理接口 $iface 未走 $SELF_HOST 的路由"; return 1; }
+	self_dev="$dev"
+	self_dir=$(umask 077; mktemp -d /tmp/zzucna-self.XXXXXX) || { ERR="无法创建临时目录"; return 1; }
+	exec 8>"$SELF_LOCK"
+	self_lock_fd || { rm -rf "$self_dir"; ERR="另一个重认证/注销正在进行"; return 1; }
+	trap 'rm -rf "$self_dir"' EXIT
+	trap 'exit 1' HUP INT TERM
+}
+
+self_fetch() {
+	local path="$1"; shift
+	curl -q -fs --noproxy '*' --interface "$self_bind" --max-time 8 --max-filesize 262144 \
+		-b "$self_dir/cookies" -c "$self_dir/cookies" "$@" "$SELF_URL/Self/$path"
+}
+
+self_login() {
+	local attempt=0
+	self_account="$1"; self_password="$2"
+	while :; do
+		attempt=$((attempt + 1))
+		self_login_once "$1" "$2" && return 0
+		[ "$attempt" -ge 2 ] && return 1
+		sleep 2
+	done
+}
+
+self_login_once() {
+	local page action check status
+	: > "$self_dir/cookies"
+	page=$(self_fetch 'login/?302=LI') || return 1
+	action=$(printf '%s\n' "$page" | awk -F'"' '/<form action="\/Self\/login\/verify/ && /method="post"/ {print $2; exit}')
+	printf '%s\n' "$action" | grep -Eq '^/Self/login/verify(;jsessionid=[[:alnum:]]+)?$' || return 1
+	# 验证码显示时停止，只使用浏览器自动提交的隐藏字段。
+	printf '%s\n' "$page" | awk '/id="randomDiv"/ && prev ~ /class="form-group hide"/ {ok=1} {prev=$0} END {exit !ok}' || return 1
+	check=$(printf '%s\n' "$page" | sed -n 's/.*name="checkcode" value="\([0-9][0-9]*\)".*/\1/p' | head -n 1)
+	[ -n "$check" ] || return 1
+	status=$(self_fetch "login/randomCode?t=$(date +%s)" -e "$SELF_URL/Self/login/?302=LI" -o /dev/null -w '%{http_code}') || return 1
+	[ "$status" = "200" ] || return 1
+	printf 'foo=&bar=&checkcode=%s&account=%s&password=%s&code=' "$check" "$(urlencode "$1")" "$(urlencode "$2")" |
+		self_fetch "${action#/Self/}" -H "Origin: $SELF_URL" -e "$SELF_URL/Self/login/?302=LI" \
+			--data-binary @- -D "$self_dir/response" -o /dev/null || return 1
+	tr -d '\r' < "$self_dir/response" | grep -Eiq "^location: ($SELF_URL)?/Self/dashboard$"
+}
+
+self_sessions() {
+	local list attempt=0
+	while :; do
+		attempt=$((attempt + 1))
+		list=$(self_fetch dashboard/getOnlineList -H 'X-Requested-With: XMLHttpRequest' -e "$SELF_URL/Self/dashboard") || list=""
+		case "${list#"${list%%[![:space:]]*}"}" in
+			\[* ) jsonfilter -s "$list" -e '@' >/dev/null 2>&1 && { printf '%s\n' "$list"; return 0; } ;;
+		esac
+		[ "$attempt" -ge 2 ] && return 1
+		# 网页会话可能已被其它自助操作作废：重新登录后再取一次
+		self_login_once "$self_account" "$self_password" >/dev/null 2>&1 || return 1
+	done
+}
+
+# 发送下线请求，返回 0 表示自助页确认受理
+self_kick() {
+	local result
+	result=$(self_fetch dashboard/tooffline -H 'X-Requested-With: XMLHttpRequest' -e "$SELF_URL/Self/dashboard" \
+		--get --data-urlencode "sessionid=$1") || return 1
+	[ "$(jsonfilter -s "$result" -e '@.success' 2>/dev/null)" = "true" ]
+}
+
+self_logout() {
+	local id="$1" addr="$2" list match session sid filter try=1 i tries="${self_tries:-2}"
+	filter="@[@.ip=\"$addr\"]"
+	list=$(self_sessions) || { echo "在线列表不可用"; return 1; }
+	match=$(jsonfilter -s "$list" -e "$filter.ip" 2>/dev/null)
+	if [ -z "$match" ]; then
+		# 自助列表比认证服务器滞后：线路仍在线时继续观察
+		i=0
+		while :; do
+			case "$(query_state "$id")" in
+				offline) echo "already offline"; return 0 ;;
+				online)  ;;
+				*)       echo "无法确认线路状态"; return 1 ;;
+			esac
+			i=$((i + 1))
+			[ "$i" -ge 5 ] && { echo "自助列表未出现 $addr 的会话但线路仍在线"; return 1; }
+			sleep 2
+			list=$(self_sessions) || { echo "在线列表不可用"; return 1; }
+			match=$(jsonfilter -s "$list" -e "$filter.ip" 2>/dev/null)
+			[ -n "$match" ] && break
+		done
+	fi
+	[ "$match" = "$addr" ] || { echo "未找到唯一匹配 $addr 的会话"; return 1; }
+	session=$(jsonfilter -s "$list" -e "$filter.sessionId" 2>/dev/null)
+	[ -n "$session" ] && [ "$session" != "null" ] || { echo "会话缺少标识"; return 1; }
+	resolve_bind "$id" && [ "$BIND" = "$addr" ] || { echo "线路 IP 已变更"; return 1; }
+	# 自助系统强制下线有限流（密了会返回成功但不执行）：定时任务每条线路最多踢 2 次、间隔 15 秒；
+	# 页面手动注销只踢 1 次，避免超过 rpcd 的调用超时。会话消失 / 被换 / 认证已离线都算下线生效
+	while :; do
+		self_kick "$session" || { echo "自助页拒绝下线"; return 1; }
+		i=0
+		while [ "$i" -lt 8 ]; do
+			list=$(self_sessions) || { echo "无法确认下线"; return 1; }
+			match=$(jsonfilter -s "$list" -e "$filter.ip" 2>/dev/null)
+			[ -z "$match" ] && { echo "logout ok"; return 0; }
+			sid=$(jsonfilter -s "$list" -e "$filter.sessionId" 2>/dev/null)
+			if [ -n "$sid" ] && [ "$sid" != "$session" ]; then
+				echo "已注销，但线路已被重新登录（会话 $session → $sid）"
+				return 2
+			fi
+			[ "$(query_state "$id")" = "offline" ] && { echo "logout ok"; return 0; }
+			i=$((i + 1))
+			sleep 1
+		done
+		[ "$try" -ge "$tries" ] && { echo "线路仍在线（自助系统未执行下线）"; return 1; }
+		try=$((try + 1))
+		sleep 15
+	done
+}
+
+cmd_self_reauth() (
+	local iface="$1" id addr account password active_account="" active_password="" msg st rc=0
+	shift
+	if ! self_open "$iface"; then
+		logger -t "$TAG" "scheduled self re-auth: $ERR，跳过"
+		return 1
+	fi
+	for id in "$@"; do
+		if ! resolve_bind "$id" || [ -z "$BIND" ] || [ "$BIND" = "$self_bind" ]; then
+			logger -t "$TAG" "scheduled self re-auth [$id]: 须绑定不同于管理接口的线路 IPv4，跳过"
+			rc=1; continue
+		fi
+		addr="$BIND"
+		account=$(lget "$id" account)
+		password=$(lget "$id" password)
+		if [ -z "$account" ] || [ -z "$password" ]; then
+			logger -t "$TAG" "scheduled self re-auth [$id]: 未配置账号或密码，跳过"
+			rc=1; continue
+		fi
+		if [ "$account" != "$active_account" ] || [ "$password" != "$active_password" ]; then
+			if ! self_login "$account" "$password"; then
+				logger -t "$TAG" "scheduled self re-auth [$id]: 自助登录失败、页面变化或需要验证码，停止本次重认证"
+				return 1
+			fi
+			active_account="$account"; active_password="$password"
+		fi
+		msg=$(self_logout "$id" "$addr"); st=$?
+		case "$st" in
+		0) logger -t "$TAG" "scheduled self re-auth [$id]: $msg, login $(login_log "$id"), now: $(query_state "$id")" ;;
+		2) logger -t "$TAG" "scheduled self re-auth [$id]: $msg，不再重登" ;;
+		*) logger -t "$TAG" "scheduled self re-auth [$id]: $msg，未重登"; rc=1 ;;
+		esac
+	done
+	return "$rc"
+)
+
 # 页面「重新认证」：注销（若在线）→ 隔 1s → 登录，输出登录结果 JSON
 cmd_relogin() {
-	local id="$1" lo="" out
+	local id="$1" lo="" out st
 	line_exists "$id" || { bad_line "$id"; return; }
 	exec 9>"$LOCK"; lock_fd
 	if [ "$(query_state "$id")" = "online" ]; then
@@ -1567,18 +1787,36 @@ cmd_relogin() {
 		sleep 1
 	fi
 	out=$(cmd_login "$id")
-	logger -t "$TAG" "manual re-auth [$id]: ${lo}login $(res_log "$out")"
+	st=$(query_state "$id")
+	# 注销后掉线检测可能抢先重登：线路已在线即视为达成，不报“已经在线”失败
+	if [ "$(jsonfilter -s "$out" -e '@.result' 2>/dev/null)" != "1" ] && [ "$st" = "online" ]; then
+		out=$(json_init
+			json_add_int ts "$(date +%s)"
+			json_add_string id "$id"
+			json_add_int result 1
+			json_add_string msg "线路已在线（掉线检测已重新登录）"
+			json_dump)
+	fi
+	logger -t "$TAG" "manual re-auth [$id]: ${lo}login $(res_log "$out"), now: $st"
 	echo "$out"
 }
 
 cmd_reauth() {
-	local id
+	local id iface ids
 	exec 9>"$LOCK"; lock_fd
 	if [ -n "$1" ]; then
-		line_exists "$1" && reauth_one "$1"
+		line_exists "$1" || return 1
+		ids="$1"
 	else
 		logger -t "$TAG" "scheduled re-auth start"
-		for id in $(line_ids); do reauth_one "$id"; done
+		ids=$(line_ids)
+	fi
+	[ -n "$ids" ] || return 0
+	iface=$(cfg self_reauth_iface)
+	if [ -n "$iface" ]; then
+		cmd_self_reauth "$iface" $ids
+	else
+		for id in $ids; do reauth_one "$id"; done
 	fi
 }
 
@@ -2334,6 +2572,9 @@ config zzucampusnetagent 'config'
 	option baseurl 'portal1.zzu.edu.cn'
 	option auto_relogin '0'
 	option relogin_time '06:00'
+	# 定时重认证从哪里注销：留空 = 原 ePortal logout 接口；
+	# 填一个独立未认证校园网接口（如 macvlan）则从学校自助系统按线路 IP 下线
+	option self_reauth_iface ''
 	option watchdog '0'
 	# 掉线检测间隔：纯数字 = 分钟（cron）；加 s = 秒（如 5s，procd 常驻进程快速探测）
 	option watchdog_interval '5'
@@ -2376,6 +2617,7 @@ add_def() { uci -q get "zzucampusnetagent.config.$1" >/dev/null 2>&1 || uci set 
 add_def baseurl portal1.zzu.edu.cn
 add_def auto_relogin 0
 add_def relogin_time 06:00
+add_def self_reauth_iface ''
 add_def watchdog 0
 add_def watchdog_interval 5
 uci commit zzucampusnetagent

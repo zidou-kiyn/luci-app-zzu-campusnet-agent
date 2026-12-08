@@ -7,6 +7,8 @@ config zzucampusnetagent 'config'
 	option baseurl 'portal1.zzu.edu.cn'
 	option auto_relogin '1'
 	option relogin_time '06:00'
+	# 定时重认证经由独立未认证接口从学校自助系统按 IP 下线（留空 = 原 ePortal logout 接口）
+	option self_reauth_iface 'zzumgmt'
 	option watchdog '1'
 	option watchdog_interval '5s'
 	option probe '1'

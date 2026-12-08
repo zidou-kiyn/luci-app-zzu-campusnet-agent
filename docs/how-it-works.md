@@ -8,11 +8,48 @@
 |------|------|
 | 查询 | `https://<baseurl>:802/eportal/portal/custom` |
 | 登录 | `https://<baseurl>:802/eportal/portal/login?user_account=,0,<账号><运营商后缀>&user_password=<base64 后再 URL 编码的密码>` |
-| 注销 | `https://<baseurl>:802/eportal/portal/logout` |
+| 注销 | `https://<baseurl>:802/eportal/portal/logout`（定时重认证可改用自助系统，见下） |
 
 认证服务器按校区区分：荷园、柳园为 `portal1.zzu.edu.cn`，松园为 `portal2.zzu.edu.cn`。这些域名只有校园网 DNS 能解析，而路由器常改用公共 DNS，所以插件先向各接口 DHCP 下发（含因 `peerdns=0` 未启用）的 DNS 查询，再退回系统 DNS，结果缓存 10 分钟，请求时用 `curl --resolve` 直连。不校验证书：开机时钟未同步时校验会失败，导致无法认证。
 
 运营商后缀：移动 `@cmcc`、联通 `@unicom`、电信 `@telecom`、学科专网 `@zzuplan`，校园网不加后缀。
+
+## 定时重认证的注销
+
+如果原 `logout` 接口一直超时（登录随后返回「已经在线」），可以在设置里选一个**定时自助注销接口**。它是一个独立的、未认证的校园网接口（如单独的 macvlan 或另接的网口），用来访问学校自助系统 `http://10.2.7.16:8080/Self/`：
+
+1. 用线路账号登录自助系统（只用浏览器自动提交的隐藏 `checkcode`；页面要求输入验证码时停止，不改用人工识别）
+2. 拉取在线列表，按线路当前的 IPv4 精确匹配会话，匹配不到或有多个时跳过该线路
+3. 用该会话的 `sessionid` 下线，再拉一次列表确认该 IP 已不在线
+4. 确认下线后才从原线路登录；任一步失败都不重登，避免「已经在线」的死循环
+
+该接口只访问自助系统，不能是已认证线路，也不能与线路共用 IP。自助系统用 HTTP 明文提交校园网密码，不开启此功能就不会走这条路径。
+
+### 建立管理接口
+
+把下面这段里的 MAC 换成同网段里未使用的值，然后 `ifup zzumgmt`：
+
+```sh
+# 独立的策略路由表名
+[ -f /etc/iproute2/rt_tables ] && ! grep -q zzumgmt /etc/iproute2/rt_tables && echo '105 zzumgmt' >> /etc/iproute2/rt_tables
+
+uci set network.zzumgmt_dev=device
+uci set network.zzumgmt_dev.name='zzumgmt'
+uci set network.zzumgmt_dev.type='macvlan'
+uci set network.zzumgmt_dev.ifname='eth1'          # 校园网物理口
+uci set network.zzumgmt_dev.macaddr='02:00:00:00:00:01'   # 固定本地 MAC，别和同网段其他设备重复
+uci set network.zzumgmt=interface
+uci set network.zzumgmt.proto='dhcp'
+uci set network.zzumgmt.device='zzumgmt'
+uci set network.zzumgmt.peerdns='0'
+uci set network.zzumgmt.ip4table='zzumgmt'          # 默认路由只进自己的表，不动 main
+uci commit network && ifup zzumgmt
+
+uci set zzucampusnetagent.config.self_reauth_iface='zzumgmt'
+uci commit zzucampusnetagent
+```
+
+验证：`ip -4 -br addr show zzumgmt` 拿到地址，`curl --interface <该地址> -o /dev/null -w '%{http_code}\n' 'http://10.2.7.16:8080/Self/login/?302=LI'` 返回 200。接口不进 `99-multipath` 的 `GROUPS`，不会参与多路聚合。
 
 多线路时每条线路绑定一个 netifd 接口，请求用 `curl --interface <该接口 IP>` 发出，认证服务器据此把不同 IP 分别认证为不同运营商。线路未绑定接口时走系统默认路由。
 
